@@ -59,6 +59,7 @@ static FPS: AtomicI32 = AtomicI32::new(240);
 static FOV: AtomicI32 = AtomicI32::new(70);
 static FOV_ON: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(true);
+static INIT_GUARD: AtomicBool = AtomicBool::new(false);
 static GAME_PID: AtomicU32 = AtomicU32::new(0);
 static mut H_PATH: HWND = null_mut();
 static mut H_EDIT: HWND = null_mut();
@@ -536,9 +537,7 @@ fn set_path_text() {
 }
 
 unsafe fn set_fov_label() {
-    let on = FOV_ON.load(Ordering::Relaxed);
-    let txt = if on { "度 (已启用)" } else { "度 (60=原版)" };
-    SetWindowTextW(H_FOVVAL, wide(txt).as_ptr());
+    SetWindowTextW(H_FOVVAL, wide("不建议使用，实验功能容易崩").as_ptr());
 }
 
 fn browse() {
@@ -692,21 +691,42 @@ unsafe fn fov_hook_on(h: HANDLE, base: usize) -> bool {
         None => return false,
     };
     if cur[0] == 0xFF && cur[1] == 0x25 {
-        // 已经装过（可能是上一个启动器实例），直接复用跳板
         let tr = u64::from_le_bytes(cur[6..14].try_into().unwrap()) as usize;
-        if tr != 0 {
+        // 只有跳板在模块内（代码洞）才复用；私有页跳板一律拆掉重装
+        let mut in_module = false;
+        if let Some((ga, _)) = module_base(h, "GameAssembly.dll") {
+            if tr >= ga && tr < ga + 0x2000_0000 {
+                in_module = true;
+            }
+        }
+        if tr != 0 && in_module {
             TRAMP.store(tr, Ordering::Relaxed);
             HOOKED.store(true, Ordering::Relaxed);
             fov_hook_set(h, FOV.load(Ordering::Relaxed) as f32);
             return true;
         }
+        // 私有页跳板：先恢复原始 20 字节，再重新装到代码洞
+        wb(h, target, &FOV_ORIG);
     }
     if cur != FOV_ORIG {
         return false;
     }
     let pid = GAME_PID.load(Ordering::Relaxed);
     let th = suspend_all(pid);
-    let tramp = VirtualAllocEx(h, null_mut(), 0x1000, 0x3000, 0x40) as usize;
+    // 优先把跳板放进 GameAssembly 的 .text 代码洞（模块内的页不会被反作弊回收）
+    let mut tramp = 0usize;
+    let ga_opt = module_base(h, "GameAssembly.dll").or_else(|| module_base(h, "gameassembly.dll"));
+    if let Some((ga, _)) = ga_opt {
+        let cave = ga + 0x6C719;
+        if let Some(b) = rb(h, cave, 0x40) {
+            if b.iter().all(|v| *v == 0xCC) {
+                tramp = cave;
+            }
+        }
+    }
+    if tramp == 0 {
+        tramp = VirtualAllocEx(h, null_mut(), 0x1000, 0x3000, 0x40) as usize;
+    }
     if tramp == 0 {
         resume_all(th);
         return false;
@@ -868,9 +888,11 @@ extern "system" fn wndproc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                 H_SLIDER = CreateWindowExW(0, wide("EDIT").as_ptr(), null_mut(),
                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_NUMBER,
                     u(94), u(150), u(76), u(28), h, ID_FOV as HMENU, inst, null_mut());
+                INIT_GUARD.store(true, Ordering::Relaxed);
                 SetWindowTextW(H_SLIDER, wide(&FOV.load(Ordering::Relaxed).to_string()).as_ptr());
-                H_FOVVAL = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("度 (60=原版)").as_ptr(),
-                    WS_CHILD | WS_VISIBLE | SS_LEFT, u(180), u(152), u(180), u(24), h, null_mut(), inst, null_mut());
+                INIT_GUARD.store(false, Ordering::Relaxed);
+                H_FOVVAL = CreateWindowExW(0, wide("STATIC").as_ptr(), wide("不建议使用，实验功能容易崩").as_ptr(),
+                    WS_CHILD | WS_VISIBLE | SS_LEFT, u(94), u(182), u(380), u(22), h, null_mut(), inst, null_mut());
                 set_fov_label();
 
                 for c in [l1, H_PATH, b1, l2, H_EDIT, b2, H_FOVCHK, H_SLIDER, H_FOVVAL] {
@@ -904,7 +926,7 @@ extern "system" fn wndproc(h: HWND, msg: u32, w: usize, l: isize) -> isize {
                         launch();
                         0
                     }
-                    ID_FOV if code == EN_CHANGE => {
+                    ID_FOV if code == EN_CHANGE && !INIT_GUARD.load(Ordering::Relaxed) => {
                         let len = SendMessageW(H_SLIDER, WM_GETTEXTLENGTH as usize, 0, 0) as usize;
                         let mut buf = vec![0u16; len + 2];
                         SendMessageW(H_SLIDER, WM_GETTEXT as usize, len + 1, buf.as_mut_ptr() as isize);
@@ -958,7 +980,7 @@ fn main() {
         let (dir, fps, fov, fov_on) = load_cfg();
         FPS.store(fps, Ordering::Relaxed);
         FOV.store(fov, Ordering::Relaxed);
-        FOV_ON.store(fov_on, Ordering::Relaxed);
+        FOV_ON.store(false, Ordering::Relaxed); // 启动时始终关闭 FOV，需用户手动勾选
         GAME_DIR = match dir {
             Some(d) if game_exe_in(&d) => Some(d),
             _ => detect_game_dir(),
